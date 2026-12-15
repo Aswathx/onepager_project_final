@@ -201,9 +201,9 @@ with st.sidebar:
     ignore_saved = st.checkbox("Ignore data and answers saved from earlier runs", False, key="ignore_saved")
 
 company = st.text_input("Company name", placeholder="e.g. Assessli", key="company")
-product = st.text_input("Product name (optional)", key="product",
+product = st.text_input("Product name", key="product",
                         help="Shown in the blue box. If the questionnaire has no product name, type it here or in step 2.")
-qfile = st.file_uploader("Questionnaire (optional)", type=["pdf", "docx", "pptx", "txt", "md", "json"], key="qfile")
+qfile = st.file_uploader("Questionnaire", type=["pdf", "docx", "pptx", "txt", "md", "json"], key="qfile")
 
 if st.button("1. Collect the data", type="primary", disabled=not (company and template), key="go"):
     for k in ("prep", "result", "stage"):
