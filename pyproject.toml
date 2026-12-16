@@ -16,3 +16,8 @@ dependencies = [
     "streamlit",
     "truststore"
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
