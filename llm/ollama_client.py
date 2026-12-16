@@ -1,7 +1,7 @@
 # llm/ollama_client.py
 
 # Must match the exact name shown by:  ollama list
-MODEL_NAME = "qwen3.5:9b"
+MODEL_NAME = "qwen3:8b"
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 
