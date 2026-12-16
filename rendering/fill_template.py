@@ -752,7 +752,7 @@ def build_map(prs, slide_index: int = 0) -> tuple[dict, list[str]]:
     for gf in _tables(slide):
         for ri, ci, cell, box, cs in _cells(gf):
             text = _clean(cell.text_frame.text)
-            if not text:
+            if not text or "{{" in text: # a token in value cell, never a label 
                 continue
             if (k := _match_alias(text, LOGO_ALIASES)):
                 mp["logo_rows"][text] = k

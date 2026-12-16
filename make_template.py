@@ -1,0 +1,517 @@
+"""
+make_template.py - turn a REAL, filled company one-pager (or any designed slide) into the token template the pipeline needs.
+
+    uv run python make_template.py tests\\assets\\Sample.pptx templates\\onepager_template.pptx
+
+What it does (your input file is never changed):
+  * every table label - known ones AND new ones like 'Founded' (HQ, Employees, Funding, Revenue, Vertical Market ... Model/s, GTM Partners ...) -> the value cell next to it
+    becomes {{hq}}, {{employees}} ...; the logo rows get {{logo:gtm_partners[0..3]}} and the sample logo pictures are removed
+  * the company logo picture -> {{logo:company_logo}}
+  * company name / website / company description / product name / product description: the real text on the slide is found by
+    POSITION and replaced by the placeholder (the old text is gone, nothing is left behind)
+  * anything it cannot find is added at the standard place; the last line lists what is still missing
+Tables and shapes inside groups are handled too.
+"""
+from __future__ import annotations
+
+import copy
+import re
+import sys
+from pathlib import Path
+
+from pptx import Presentation
+from pptx.dml.color import RGBColor
+from pptx.enum.dml import MSO_FILL
+from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.enum.text import PP_ALIGN
+from pptx.oxml.ns import qn
+from pptx.util import Pt
+
+from rendering import fill_template as ft
+from run_onepager import TO_SECTION_KEYS
+
+ROOT = Path(__file__).resolve().parent
+TEXT_KEYS = ("company_name", "website", "company_description", "product_name", "product_description")
+ROWS = ("gtm_partners", "key_customers", "main_competitors")
+
+
+# ------------------------------------------------------------------ hidden shapes (mc:AlternateContent)
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+_SHAPE_TAGS = {qn("p:sp"), qn("p:pic"), qn("p:graphicFrame"), qn("p:grpSp"), qn("p:cxnSp")}
+
+
+def _unwrap_tree(tree) -> int:
+    n = 0
+    for ac in list(tree.iter(f"{{{MC_NS}}}AlternateContent")):
+        parent = ac.getparent()
+        if parent is None:
+            continue
+        pick = None
+        for branch in (ac.find(f"{{{MC_NS}}}Choice"), ac.find(f"{{{MC_NS}}}Fallback")):
+            if branch is not None and any(ch.tag in _SHAPE_TAGS for ch in branch):
+                pick = branch
+                break
+        kids = [ch for ch in pick if ch.tag in _SHAPE_TAGS] if pick is not None else []
+        idx = parent.index(ac)
+        parent.remove(ac)
+        for k, ch in enumerate(kids):
+            parent.insert(idx + k, ch)
+        n += 1
+    return n
+
+
+def unwrap_alternate_content(prs) -> int:
+    """PowerPoint hides some shapes (tables, pictures with effects) inside <mc:AlternateContent>; python-pptx cannot see them.
+    Replace each wrapper by the shapes it holds, so every table and logo of the sample is found (slides AND their layouts)."""
+    n = 0
+    for slide in prs.slides:
+        n += _unwrap_tree(slide.shapes._spTree)
+        n += _unwrap_tree(slide.slide_layout.shapes._spTree)
+    return n
+
+
+# ------------------------------------------------------------------ helpers
+def tokens_in(prs) -> set[str]:
+    found = set()
+    for sh, _ in ft._iter_shapes(prs.slides[0].shapes):
+        frames = []
+        if getattr(sh, "has_table", False) and sh.has_table:
+            frames = [c.text_frame for r in sh.table.rows for c in r.cells]
+        elif getattr(sh, "has_text_frame", False) and sh.has_text_frame:
+            frames = [sh.text_frame]
+        for tf in frames:
+            found |= {m.group(1) for m in re.finditer(r"\{\{([^}]+)\}\}", tf.text)}
+    return found
+
+
+def _tables(slide):
+    """(graphic frame, absolute box) of every table, also the ones inside groups."""
+    return [(sh, box) for sh, box in ft._iter_shapes(slide.shapes) if getattr(sh, "has_table", False) and sh.has_table]
+
+
+def _cells(gf, box):
+    """yield (row, col, cell, absolute box, colspan) for every non-spanned cell, with the group scaling applied."""
+    ax = box[2] / gf.width if gf.width else 1.0
+    ay = box[3] / gf.height if gf.height else 1.0
+    xs, ys = [box[0]], [box[1]]
+    for c in gf.table.columns:
+        xs.append(xs[-1] + c.width * ax)
+    for r in gf.table.rows:
+        ys.append(ys[-1] + r.height * ay)
+    for ri, row in enumerate(gf.table.rows):
+        for ci, cell in enumerate(row.cells):
+            if cell.is_spanned:
+                continue
+            cs = cell.span_width if cell.is_merge_origin else 1
+            rs = cell.span_height if cell.is_merge_origin else 1
+            yield ri, ci, cell, (xs[ci], ys[ri], xs[ci + cs] - xs[ci], ys[ri + rs] - ys[ri]), cs
+
+
+def _add_box(slide, key, box, size, bold=False, name=None):
+    l, t, w, h = (int(v) for v in box)
+    tb = slide.shapes.add_textbox(l, t, max(w, 1), max(h, 1))
+    tb.name = name or f"{key}_box"
+    tf = tb.text_frame
+    tf.word_wrap = True
+    tf.text = "{{" + key + "}}"
+    r = tf.paragraphs[0].runs[0]
+    r.font.size, r.font.bold = Pt(size), bold
+    return tb
+
+
+def _is_bar(sh, box, W, H) -> bool:
+    """the coloured product-name bar: a wide solid-filled shape in the top right"""
+    if ft._is_picture(sh) or sh.shape_type == MSO_SHAPE_TYPE.GROUP or (getattr(sh, "has_table", False) and sh.has_table):
+        return False
+    if not getattr(sh, "has_text_frame", False) or not sh.has_text_frame:
+        return False
+    if box[0] + box[2] / 2 < W / 2 or box[2] < W * 0.25 or box[1] > H * 0.3:
+        return False
+    try:
+        return sh.fill.type == MSO_FILL.SOLID
+    except Exception:
+        return False
+
+
+def _has_cell_picture_fill(cell) -> bool:
+    tcPr = cell._tc.tcPr
+    return tcPr is not None and tcPr.find(qn("a:blipFill")) is not None
+
+
+def _clear_cell_picture_fill(cell) -> None:
+    tcPr = cell._tc.tcPr
+    if tcPr is not None:
+        for el in tcPr.findall(qn("a:blipFill")):
+            tcPr.remove(el)
+
+
+def keep_only_slide(prs, index: int = 0) -> None:
+    """The template is ONE slide. Drop every other slide (and the PowerPoint 'sections' that point at them, which would
+    make PowerPoint ask to repair the file), then make the kept slide slide 1."""
+    ids = list(prs.slides._sldIdLst)
+    if not 0 <= index < len(ids):
+        raise SystemExit(f"--slide {index + 1}: the file has only {len(ids)} slide(s)")
+    for i, sld in enumerate(ids):
+        if i != index:
+            prs.part.drop_rel(sld.rId)
+            prs.slides._sldIdLst.remove(sld)
+    for ext in prs.part._element.xpath("./p:extLst/p:ext"):
+        if ext.xpath(".//*[local-name()='sectionLst']"):
+            ext.getparent().remove(ext)
+
+
+def bake_layout_tables(prs, remove_from_layout: bool) -> int:
+    """Many company templates keep the TABLES (HQ / Funding / logo rows / product table with their labels) on the slide LAYOUT and put
+    the values on the slide as separate text placeholders and picture placeholders. The slide itself then has no table at all.
+    Copy those tables onto the slide (same position, behind everything) so the rest of the script sees them like normal tables."""
+    slide = prs.slides[0]
+    if _tables(slide):
+        return 0  # the slide has its own tables
+    tree = slide.shapes._spTree
+    next_id = max([int(i) for i in tree.xpath("//p:cNvPr/@id")] + [1]) + 1
+    moved = 0
+    for sh, box in list(ft._iter_shapes(slide.slide_layout.shapes)):
+        if not (getattr(sh, "has_table", False) and sh.has_table):
+            continue
+        el = copy.deepcopy(sh._element)
+        xf = el.find(qn("p:xfrm"))
+        if xf is not None:  # the absolute position (a table inside a layout group would otherwise jump)
+            off, ext = xf.find(qn("a:off")), xf.find(qn("a:ext"))
+            off.set("x", str(box[0])); off.set("y", str(box[1])); ext.set("cx", str(box[2])); ext.set("cy", str(box[3]))
+        el.xpath(".//p:cNvPr")[0].set("id", str(next_id))
+        next_id += 1
+        tree.insert(2, el)  # right after nvGrpSpPr / grpSpPr: behind every other shape
+        if remove_from_layout:
+            sh._element.getparent().remove(sh._element)
+        moved += 1
+    return moved
+
+
+def _remove_sample_shapes(slide, box):
+    """Delete the sample content lying on top of a table cell: text boxes / text placeholders holding the sample value and
+    pictures / picture placeholders holding a sample logo. Returns (number removed, (font size, alignment) of the removed text)."""
+    l, t, w, h = box
+    removed, style = 0, (None, None)
+    for sh, (sl, st, sw, shh) in list(ft._iter_shapes(slide.shapes)):
+        if sh.shape_type == MSO_SHAPE_TYPE.GROUP or (getattr(sh, "has_table", False) and sh.has_table):
+            continue
+        has_text = getattr(sh, "has_text_frame", False) and sh.has_text_frame and ft._clean(sh.text_frame.text) and "{{" not in sh.text_frame.text
+        if not (ft._is_picture(sh) or has_text):
+            continue
+        cx, cy = sl + sw / 2, st + shh / 2
+        if l <= cx <= l + w and t <= cy <= t + h:
+            if has_text and style == (None, None):
+                runs = [r for p in sh.text_frame.paragraphs for r in p.runs if r.text.strip()]
+                size = next((r.font.size for r in runs if r.font.size), None)
+                align = next((p.alignment for p in sh.text_frame.paragraphs if p.alignment is not None), None)
+                style = (size, align)
+            sh._element.getparent().remove(sh._element)
+            removed += 1
+    return removed, style
+
+
+# ------------------------------------------------------------------ step 1: tables (labels, values, logo rows) - for ANY labels
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+
+def _is_bold(cell) -> bool:
+    runs = [r for p in cell.text_frame.paragraphs for r in p.runs if r.text.strip()]
+    return bool(runs) and all(r.font.bold for r in runs)
+
+
+def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
+    """Every label cell -> a placeholder in the value cell next to it. Known labels (ALIASES) get the standard key; a label the code
+    has never seen (e.g. 'Founded') gets {{company.founded}} / {{product.founded}} (left / right half of the slide). A row whose
+    cells hold sample logos (or are empty slots) becomes a logo row {{logo:<key>[0..n]}}. Nothing of the sample data stays."""
+    slide, W = prs.slides[0], prs.slide_width
+    notes, slot_boxes, custom = [], [], []
+    tabs = _tables(slide)
+    notes.append(f"tables found on the slide: {len(tabs)}" + ("" if tabs else "   <-- NONE: the HQ/Funding/logo/product tables are not real tables"))
+    for gf, box in tabs:
+        cells = list(_cells(gf, box))
+        ncols = len(gf.table.columns)
+        section = "company" if box[0] + box[2] / 2 < W / 2 else "product"
+        known = {}
+        for ri, ci, cell, _cb, cs in cells:
+            text = ft._clean(cell.text_frame.text)
+            if not text or "{{" in text:
+                continue
+            if (k := ft._match_alias(text, ft.LOGO_ALIASES)):
+                known[(ri, ci)] = ("logo", k)
+            elif (k := ft._match_alias(text, ft.ALIASES)):
+                known[(ri, ci)] = ("val", k)
+        lcols = {ci for _ri, ci in known}  # the columns that hold labels in this table
+        if not lcols:
+            lcols = {ci for _ri, ci, cell, _cb, _cs in cells if _is_bold(cell)}
+        if not lcols and ncols >= 2:
+            lcols = {0}
+        for ri, ci, cell, _cb, cs in cells:
+            text = ft._clean(cell.text_frame.text)
+            if ci not in lcols or not text or "{{" in text:
+                continue
+            nxt = min([c for c in lcols if c > ci + cs - 1] or [ncols])
+            slots = [(c, b) for r_, c_, c, b, _ in cells if r_ == ri and ci + cs <= c_ < nxt]
+            if not slots:
+                continue
+            kind, key = known.get((ri, ci), (None, None))
+            if kind is None:  # a label the code does not know
+                slug = _slug(text)
+                if not slug:
+                    continue
+                has_pic = any(ft._pictures_inside(slide, b) or _has_cell_picture_fill(c) for c, b in slots)
+                if has_pic or (len(slots) >= 2 and all(not ft._clean(c.text_frame.text) for c, _ in slots)):
+                    kind, key = "logo", f"{section}.{slug}"
+                else:
+                    kind, key = "val", f"{section}.{slug}"
+                custom.append(("logo:" if kind == "logo" else "") + key)
+            if kind == "logo":
+                for i, (c, b) in enumerate(slots):
+                    _remove_sample_shapes(slide, b)  # sample logo (picture or picture placeholder) lying on this cell
+                    _clear_cell_picture_fill(c)  # logo used as the cell background instead of a picture
+                    ft._set_text_keep_format(c.text_frame, "{{logo:" + f"{key}[{i}]" + "}}")
+                    for par in c.text_frame.paragraphs:  # small placeholder text, so an empty logo cell never makes the table grow
+                        for run in par.runs:
+                            run.font.size = Pt(7)
+                slot_boxes += [b for _, b in slots]
+                notes.append(f"logo row  {text!r:30} -> {key} ({len(slots)} slots)")
+            else:
+                style = (None, None)
+                for _c, _b in slots:  # sample value lying on the cell as a text box / text placeholder
+                    n_rm, st = _remove_sample_shapes(slide, _b)
+                    style = st if style == (None, None) else style
+                ft._set_text_keep_format(slots[0][0].text_frame, "{{" + key + "}}")
+                for par in slots[0][0].text_frame.paragraphs:  # keep the look the sample value had
+                    if style[1] is not None:
+                        par.alignment = style[1]
+                    for run in par.runs:
+                        if style[0] is not None:
+                            run.font.size = style[0]
+                notes.append(f"label     {text!r:30} -> {key}")
+    return notes, slot_boxes, custom
+
+
+# ------------------------------------------------------------------ step 2: company logo picture
+def tokenize_logo(prs, slot_boxes) -> tuple[list[str], tuple]:
+    slide, W, H = prs.slides[0], prs.slide_width, prs.slide_height
+    sh, box = ft.find_company_logo(slide, W, H, slot_boxes)
+    if sh is not None:
+        note = f"company logo: picture {sh.name!r} (biggest picture in the top-left) -> {{{{logo:company_logo}}}}"
+        sh._element.getparent().remove(sh._element)
+    else:
+        box = (int(W * 0.034), int(H * 0.06), int(W * 0.165), int(H * 0.233))
+        note = "company logo: no picture found, placeholder put in the top-left corner"
+    tb = slide.shapes.add_textbox(*(int(v) for v in box))
+    tb.name = "company_logo_slot"
+    tb.text_frame.word_wrap = True
+    tb.text_frame.text = "{{logo:company_logo}}"
+    tb.text_frame.paragraphs[0].runs[0].font.size = Pt(12)
+    return [note], tuple(int(v) for v in box)
+
+
+# ------------------------------------------------------------------ step 3: the text of the slide, found by position
+def tokenize_texts(prs, lb) -> list[str]:
+    slide, W, H = prs.slides[0], prs.slide_width, prs.slide_height
+    notes, texts = [], []
+    for sh, box in ft._iter_shapes(slide.shapes):
+        if ft._is_picture(sh) or sh.shape_type == MSO_SHAPE_TYPE.GROUP or (getattr(sh, "has_table", False) and sh.has_table):
+            continue
+        if not getattr(sh, "has_text_frame", False) or not sh.has_text_frame:
+            continue
+        text = ft._clean(sh.text_frame.text)
+        cy = box[1] + box[3] / 2
+        if not text or "{{" in text or cy > H * 0.9:  # empty, already a token, or the footer line
+            continue
+        sizes = [r.font.size.pt for p in sh.text_frame.paragraphs for r in p.runs if r.font.size]
+        texts.append({"sh": sh, "text": text, "size": max(sizes) if sizes else 0, "box": box, "cx": box[0] + box[2] / 2, "cy": cy})
+
+    tabs = [(b, " ".join(c.text_frame.text for r in g.table.rows for c in r.cells)) for g, b in _tables(slide)]
+    left = [b for b, _ in tabs if b[0] + b[2] / 2 < W / 2]
+    right = [b for b, _ in tabs if b[0] + b[2] / 2 >= W / 2]
+    info = [b for b, t in tabs if b[0] + b[2] / 2 < W / 2 and re.search(r"\{\{(hq|employees|funding|revenue)\}\}", t)]
+    logos = [b for b, t in tabs if b[0] + b[2] / 2 < W / 2 and "{{logo:" in t]
+    info_top = min((b[1] for b in info), default=lb[1] + lb[3])
+    info_bot = max((b[1] + b[3] for b in info), default=info_top)
+    logos_top = min((b[1] for b in logos), default=int(H * 0.62))
+    r_top = min((b[1] for b in right), default=int(H * 0.43))
+    used: set[int] = set()
+
+    def put(key, t, why):
+        ft._set_text_keep_format(t["sh"].text_frame, "{{" + key + "}}")
+        used.add(id(t["sh"]))
+        notes.append(f"{key:20} <- shape {t['sh'].name!r} ({why}); old text was {t['text'][:30]!r}")
+
+    top_left = [t for t in texts if t["cx"] < W / 2 and t["cy"] < info_top]
+    urls = [t for t in top_left if ft.URL_TEXT_RE.search(t["text"]) and len(t["text"]) < 80]
+    if urls:
+        put("website", min(urls, key=lambda t: t["box"][1]), "text that looks like a URL")
+    names = [t for t in top_left if id(t["sh"]) not in used and len(t["text"]) <= 60]
+    if names:
+        put("company_name", max(names, key=lambda t: (t["size"], t["box"][3])), "biggest short text next to the logo")
+    descs = [t for t in texts if t["cx"] < W / 2 and info_top <= t["cy"] < logos_top and len(t["text"]) >= 15 and id(t["sh"]) not in used]
+    if descs:
+        put("company_description", max(descs, key=lambda t: len(t["text"])), "longest text on the left")
+
+    top_right = [t for t in texts if t["cx"] >= W / 2 and t["cy"] < r_top]
+    bars = [t for t in top_right if _is_bar(t["sh"], t["box"], W, H)]
+    if bars:
+        put("product_name", max(bars, key=lambda t: t["box"][2]), "text in the coloured bar")
+    else:
+        short = [t for t in top_right if len(t["text"]) <= 60]
+        if short:
+            put("product_name", max(short, key=lambda t: (t["size"], -len(t["text"]))), "biggest short text on the right")
+    descs = [t for t in top_right if id(t["sh"]) not in used and len(t["text"]) >= 15]
+    if descs:
+        put("product_description", max(descs, key=lambda t: len(t["text"])), "longest text on the right")
+    return notes
+
+
+# ------------------------------------------------------------------ step 4: whatever is still missing is added at the standard place
+def add_missing_text_tokens(prs, lb) -> list[str]:
+    slide, W, H = prs.slides[0], prs.slide_width, prs.slide_height
+    need = [k for k in TEXT_KEYS if k not in tokens_in(prs)]
+    if not need:
+        return []
+    notes = []
+    tabs = [(b, " ".join(c.text_frame.text for r in g.table.rows for c in r.cells)) for g, b in _tables(slide)]
+    left = [b for b, _ in tabs if b[0] + b[2] / 2 < W / 2]
+    right = [b for b, _ in tabs if b[0] + b[2] / 2 >= W / 2]
+    info = [b for b, t in tabs if b[0] + b[2] / 2 < W / 2 and re.search(r"\{\{(hq|employees|funding|revenue)\}\}", t)]
+    logos = [b for b, t in tabs if b[0] + b[2] / 2 < W / 2 and "{{logo:" in t]
+    x0 = min((b[0] for b in left), default=int(W * 0.034))
+    x1 = max((b[0] + b[2] for b in left), default=int(W * 0.49))
+    info_top = min((b[1] for b in info), default=lb[1] + lb[3])
+    info_bot = max((b[1] + b[3] for b in info), default=info_top)
+    d = max(info_top - lb[1], int(H * 0.08))
+    nx = lb[0] + lb[2] + int(W * 0.01)
+    nw = x1 - nx if x1 - nx > W * 0.15 else x1 - x0
+
+    if "company_name" in need:
+        _add_box(slide, "company_name", (nx, lb[1], nw, 0.62 * d), 24, True)
+        notes.append("company_name: no text found, placed next to the logo")
+    if "website" in need:
+        _add_box(slide, "website", (nx, lb[1] + 0.545 * d, nw, 0.28 * d), 12)
+        notes.append("website: no text found, placed under the company name")
+    if "company_description" in need:
+        top = info_bot + int(H * 0.01)
+        stop = min((b[1] for b in logos), default=int(H * 0.62)) - int(H * 0.01)
+        if stop - top > H * 0.05:
+            _add_box(slide, "company_description", (x0, top, x1 - x0, stop - top), 12)
+            notes.append("company_description: no text found, placed between the HQ/Funding tables and the logo rows")
+        else:
+            notes.append("company_description: NO free space between the tables - add {{company_description}} by hand")
+
+    rx0 = min((b[0] for b in right), default=int(W * 0.51))
+    rx1 = max((b[0] + b[2] for b in right), default=int(W * 0.96))
+    r_top = min((b[1] for b in right), default=int(H * 0.43))
+    sh, box = None, None
+    for s_, b_ in ft._iter_shapes(slide.shapes):
+        if getattr(s_, "has_text_frame", False) and s_.has_text_frame and "{{product_name}}" in s_.text_frame.text:
+            sh, box = s_, b_
+    if "product_name" in need:
+        bars = [(b_[2], s_, b_) for s_, b_ in ft._iter_shapes(slide.shapes) if _is_bar(s_, b_, W, H) and "{{" not in s_.text_frame.text]
+        if bars:
+            _w, sh, box = max(bars, key=lambda b: b[0])
+            tf = sh.text_frame
+            tf.text = "{{product_name}}"
+            r, p = tf.paragraphs[0].runs[0], tf.paragraphs[0]
+            r.font.size, r.font.bold = Pt(24), True
+            r.font.color.rgb = RGBColor(255, 255, 255)
+            p.alignment = PP_ALIGN.CENTER
+            notes.append(f"product_name: written into the coloured bar {sh.name!r}")
+        else:
+            box = (rx0, lb[1], rx1 - rx0, int(H * 0.08))
+            _add_box(slide, "product_name", box, 24, True)
+            notes.append("product_name: no coloured bar found, text box placed at the top right")
+    bar_bottom = box[1] + box[3] if box else lb[1] + int(H * 0.08)
+    if "product_description" in need:
+        top = bar_bottom + int(H * 0.01)
+        _add_box(slide, "product_description", (rx0, top, rx1 - rx0, max(r_top - top - int(H * 0.01), int(H * 0.1))), 12)
+        notes.append("product_description: no text found, placed under the product name")
+    return notes
+
+
+# ------------------------------------------------------------------ pipeline-ready copy (section keys)
+_TOKEN_RE = re.compile(r"\{\{\s*(logo:)?\s*([^{}]+?)\s*\}\}")
+
+
+def _section_token(m: re.Match) -> str:
+    """{{hq}} -> {{company.headquarters}}, {{logo:gtm_partners[0]}} -> {{logo:company.gtm_partners[0]}}; custom / already dotted keys stay."""
+    logo, key = m.group(1) or "", m.group(2)
+    base, idx = re.match(r"([^\[]*)(.*)", key).groups()
+    if "." in base:
+        return m.group(0)
+    full = "company.company_logo" if base == "company_logo" else TO_SECTION_KEYS.get(base)
+    return m.group(0) if full is None else "{{" + logo + full + idx + "}}"
+
+
+def to_pipeline_tokens(src: str | Path, dst: str | Path) -> Path:
+    """Copy of a token template whose placeholders use the keys of the sectioned schema ({{company.headquarters}} ...),
+    so run_onepager needs no template map at all."""
+    prs = Presentation(str(src))
+    unwrap_alternate_content(prs)
+    for sh, _ in ft._iter_shapes(prs.slides[0].shapes):
+        frames = []
+        if getattr(sh, "has_table", False) and sh.has_table:
+            frames = [c.text_frame for r in sh.table.rows for c in r.cells]
+        elif getattr(sh, "has_text_frame", False) and sh.has_text_frame:
+            frames = [sh.text_frame]
+        for tf in frames:
+            for p in tf.paragraphs:
+                for r in p.runs:
+                    if "{{" in r.text:
+                        r.text = _TOKEN_RE.sub(_section_token, r.text)
+    Path(dst).parent.mkdir(parents=True, exist_ok=True)
+    prs.save(str(dst))
+    return Path(dst)
+
+
+# ------------------------------------------------------------------ main
+def make_template(design: str | Path, out: str | Path | None = None, slide: int = 1, all_slides: bool = False) -> tuple[Path, list[str]]:
+    design = Path(design)
+    out = Path(out) if out else ROOT / "templates" / f"{design.stem}_template.pptx"
+    prs = Presentation(str(design))
+    n_slides = len(prs.slides)
+    if not all_slides:
+        keep_only_slide(prs, slide - 1)  # the template is one slide (the one-pager)
+    wrapped = unwrap_alternate_content(prs)  # tables / pictures hidden inside mc:AlternateContent become visible
+    baked = bake_layout_tables(prs, remove_from_layout=not all_slides)  # tables that live on the slide layout
+    report = [f"input has {n_slides} slide(s); template keeps " + ("all of them" if all_slides else f"only slide {slide}"),
+              f"hidden shape wrappers (mc:AlternateContent) opened: {wrapped}",
+              f"tables found on the slide LAYOUT and moved onto the slide: {baked}"]
+    r, slot_boxes, custom = tokenize_tables(prs)
+    report += r
+    n, lb = tokenize_logo(prs, slot_boxes)
+    report += n + tokenize_texts(prs, lb) + add_missing_text_tokens(prs, lb)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    prs.save(str(out))
+
+    have = tokens_in(prs)
+    wanted = (set(TO_SECTION_KEYS) - set(ROWS)) | {"logo:company_logo"} | {f"logo:{r}[{i}]" for r in ROWS for i in range(4)}
+    missing = sorted(wanted - have)
+    if custom:
+        report.append("\nCUSTOM placeholders (labels the code did not know; add these fields to schemas/field_definitions.py so they get filled): " + ", ".join(custom))
+    left = []  # text that stays as it is: headings, footer ... (check that no real data is left in this list)
+    for sh, _b in ft._iter_shapes(prs.slides[0].shapes):
+        if getattr(sh, "has_text_frame", False) and sh.has_text_frame and not (getattr(sh, "has_table", False) and sh.has_table):
+            t = ft._clean(sh.text_frame.text)
+            if t and "{{" not in t and sh.shape_type != MSO_SHAPE_TYPE.GROUP:
+                left.append(t[:30])
+    if left:
+        report.append("kept as fixed text (must be headings / footer only): " + "; ".join(repr(x) for x in left))
+    report += [f"\nsaved -> {out}", f"placeholders written: {len(have)}",
+               "MISSING standard placeholders (add by hand in PowerPoint, e.g. type {{website}} into a text box): " + (", ".join(missing) if missing else "none")]
+    return out, report
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Turn a filled one-pager into a token template.")
+    ap.add_argument("design", help="the filled one-pager .pptx, e.g. tests/assets/assessli.pptx")
+    ap.add_argument("out", nargs="?", help="template to write (default templates/<name>_template.pptx)")
+    ap.add_argument("--slide", type=int, default=1, help="which slide of the file is the one-pager (default 1)")
+    ap.add_argument("--all-slides", action="store_true", help="keep every slide of the file (default: only the one-pager slide)")
+    a = ap.parse_args()
+    _, rep = make_template(a.design, a.out, slide=a.slide, all_slides=a.all_slides)
+    print("\n".join(rep))
