@@ -15,6 +15,7 @@ Tables and shapes inside groups are handled too.
 from __future__ import annotations
 
 import copy
+import json
 import re
 import sys
 from pathlib import Path
@@ -31,6 +32,14 @@ from rendering import fill_template as ft
 from run_onepager import TO_SECTION_KEYS
 
 ROOT = Path(__file__).resolve().parent
+_MAP: dict = {"labels": {}, "logo_rows": {}, "shapes": {}}  # what the pipeline needs to know about THIS template (written next to it as .map.json)
+
+
+def _sec(key: str) -> str:
+    """standard key -> the key of the sectioned schema ('hq' -> 'company.headquarters'); custom keys are already 'company.x' / 'product.x'"""
+    return key if "." in key else TO_SECTION_KEYS.get(key, key)
+
+
 TEXT_KEYS = ("company_name", "website", "company_description", "product_name", "product_description")
 ROWS = ("gtm_partners", "key_customers", "main_competitors")
 
@@ -297,6 +306,7 @@ def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
                 tb = _add_box(slide, "logo:" + f"{key}[{i}]", b, 7, name=f"logo_slot_{key}_{i}")
                 tb.text_frame.paragraphs[0].alignment = PP_ALIGN.CENTER
                 tb.text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE
+                _MAP["shapes"][tb.name] = "logo:" + f"{_sec(key)}[{i}]"
             slot_boxes.extend(boxes)
             notes.append(f"logo row  {text!r:30} -> {key} (1 wide cell -> 4 slots from the sample logos)")
         elif kind == "logo":
@@ -308,6 +318,7 @@ def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
                     for run in par.runs:
                         run.font.size = Pt(7)
             slot_boxes.extend(b for _, b in slots)
+            _MAP["logo_rows"][text] = _sec(key)
             notes.append(f"logo row  {text!r:30} -> {key} ({len(slots)} slots)")
         else:
             style = (None, None)
@@ -322,6 +333,7 @@ def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
                     if style[0] is not None:
                         run.font.size = style[0]
             slot_boxes.append(slots[0][1])
+            _MAP["labels"][text] = _sec(key)
             notes.append(f"label     {text!r:30} -> {key}")
 
     for gf, box in tabs:
@@ -520,6 +532,33 @@ def add_missing_text_tokens(prs, lb, slot_boxes=()) -> list[str]:
     return notes
 
 
+def _collect_shape_map(prs) -> None:
+    """Text shapes that are exactly one {{token}} (name, website, descriptions, product name, company logo): the map names them, so every
+    shape needs its own name."""
+    slide, seen = prs.slides[0], set()
+    for sh, _b in ft._iter_shapes(slide.shapes):
+        if not (getattr(sh, "has_text_frame", False) and sh.has_text_frame) or (getattr(sh, "has_table", False) and sh.has_table):
+            continue
+        m = re.fullmatch(r"\s*\{\{\s*(logo:)?\s*(\w+)\s*\}\}\s*", sh.text_frame.text)
+        if not m:
+            continue
+        base = m.group(2)
+        if m.group(1):
+            key = "logo:company.company_logo" if base == "company_logo" else None
+        else:
+            key = TO_SECTION_KEYS.get(base)
+        if not key:
+            continue
+        name = sh.name or base
+        n = 1
+        while name in seen:
+            n += 1
+            name = f"{sh.name or base}_{n}"
+        sh.name = name
+        seen.add(name)
+        _MAP["shapes"][name] = key
+
+
 # ------------------------------------------------------------------ pipeline-ready copy (section keys)
 _TOKEN_RE = re.compile(r"\{\{\s*(logo:)?\s*([^{}]+?)\s*\}\}")
 
@@ -553,6 +592,129 @@ def to_pipeline_tokens(src: str | Path, dst: str | Path) -> Path:
     Path(dst).parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(dst))
     return Path(dst)
+
+
+# ------------------------------------------------------------------ coloured table cells (e.g. the blue product-name bar)
+def _theme_rgb(prs, name: str):
+    """RGB of a theme colour name ('accent1', 'dk1' ...) from the presentation theme, or None"""
+    from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+    try:
+        theme = prs.slide_masters[0].part.part_related_by(RT.THEME)
+        root = etree_fromstring(theme.blob)
+        ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+        el = root.find(f".//a:clrScheme/a:{name}", ns)
+        c = el[0]
+        return c.get("val") if c.tag.endswith("srgbClr") else c.get("lastClr")
+    except Exception:
+        return None
+
+
+def etree_fromstring(blob):
+    from lxml import etree
+    return etree.fromstring(blob)
+
+
+_THEME_NAMES = {"ACCENT_1": "accent1", "ACCENT_2": "accent2", "ACCENT_3": "accent3", "ACCENT_4": "accent4", "ACCENT_5": "accent5",
+                "ACCENT_6": "accent6", "DARK_1": "dk1", "DARK_2": "dk2", "LIGHT_1": "lt1", "LIGHT_2": "lt2", "TEXT_1": "dk1",
+                "TEXT_2": "dk2", "BACKGROUND_1": "lt1", "BACKGROUND_2": "lt2"}
+
+
+def _cell_fill_rgb(prs, cell):
+    """solid fill colour of a table cell as 'RRGGBB' (theme colours are resolved), or None when the cell has no explicit solid fill"""
+    try:
+        if cell.fill.type != MSO_FILL.SOLID:
+            return None
+        fc = cell.fill.fore_color
+        try:
+            return str(fc.rgb)
+        except Exception:
+            base = _theme_rgb(prs, _THEME_NAMES.get(getattr(fc.theme_color, "name", ""), "accent1"))
+            if not base:
+                return None
+            r, g, b = (int(base[i:i + 2], 16) for i in (0, 2, 4))
+            br = fc.brightness or 0
+            f = (lambda c: int(c + (255 - c) * br)) if br > 0 else (lambda c: int(c * (1 + br)))
+            return "%02X%02X%02X" % (f(r), f(g), f(b))
+    except Exception:
+        return None
+
+
+def copy_cell_fill_to_shapes(prs) -> list[str]:
+    """A text shape lying on a coloured table cell (the blue product-name bar) gets the cell's colour and the cell's size itself. It looks the
+    same in PowerPoint, but any viewer that draws shape fills but not cell fills (the app's quick draft preview) now shows the colour too."""
+    slide, notes = prs.slides[0], []
+    cells = [(cb, rgb) for gf, box in _tables(slide) for _ri, _ci, cell, cb, _cs in _cells(gf, box) if (rgb := _cell_fill_rgb(prs, cell))]
+    if not cells:
+        return notes
+    for sh, b in ft._iter_shapes(slide.shapes):
+        if not (getattr(sh, "has_text_frame", False) and sh.has_text_frame) or (getattr(sh, "has_table", False) and sh.has_table):
+            continue
+        if "{{" not in sh.text_frame.text or "logo:" in sh.text_frame.text or sh.shape_type == MSO_SHAPE_TYPE.GROUP:
+            continue
+        try:
+            if sh.fill.type == MSO_FILL.SOLID:
+                continue
+        except Exception:
+            continue
+        for cb, rgb in cells:
+            if _overlap(b, cb) >= 0.6 and b[2] * b[3] >= 0.5 * cb[2] * cb[3]:
+                sh.left, sh.top, sh.width, sh.height = (int(v) for v in cb)
+                sh.fill.solid()
+                sh.fill.fore_color.rgb = RGBColor.from_string(rgb)
+                notes.append(f"{sh.name!r}: filled with the colour of the table cell under it (#{rgb})")
+                break
+    return notes
+
+
+# ------------------------------------------------------------------ footer / header graphics that live on the layout or the master
+def bake_layout_graphics(prs) -> list[str]:
+    """Footer texts ('intel', 'AI ISV Partnerships', 'Intel Confidential', page number), header logos and lines are often NOT on the slide but on its
+    layout / master. PowerPoint draws them, but any tool that only reads the slide (the app's quick draft preview) does not. Copy these plain
+    shapes onto the slide (same place, behind everything, renamed layout_* / master_*) and switch off 'show background graphics' on the slide
+    so nothing is drawn twice. Placeholders (they only exist where the slide has them) are not touched."""
+    slide = prs.slides[0]
+    layout = slide.slide_layout
+    master = layout.slide_master
+    if slide._element.get("showMasterSp") == "0":
+        return []  # the slide already hides them
+    sources = []
+    if layout._element.get("showMasterSp") != "0":
+        sources.append(("master", master))
+    sources.append(("layout", layout))
+    tree = slide.shapes._spTree
+    next_id = max([int(i) for i in tree.xpath("//p:cNvPr/@id")] + [1]) + 1
+    taken, notes, insert_at = {sh.name for sh in slide.shapes}, [], 2
+    for where, part_owner in sources:
+        for el in list(part_owner.shapes._spTree):
+            if el.tag not in _SHAPE_TAGS or el.tag == qn("p:graphicFrame"):
+                continue
+            if el.xpath(".//p:nvPr/p:ph"):
+                continue  # a placeholder
+            new = copy.deepcopy(el)
+            for ns_el in new.iter():  # pictures / links: the slide needs its own relationships to the same image parts
+                for att, rid in list(ns_el.attrib.items()):
+                    if att.startswith("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}") and rid in part_owner.part.rels:
+                        rel = part_owner.part.rels[rid]
+                        new_rid = (slide.part.relate_to(rel.target_ref, rel.reltype, is_external=True) if rel.is_external
+                                   else slide.part.relate_to(rel.target_part, rel.reltype))
+                        ns_el.set(att, new_rid)
+            for c in new.xpath(".//p:cNvPr"):  # unique ids and names (the map finds shapes by name)
+                c.set("id", str(next_id))
+                next_id += 1
+                nm = f"{where}_{c.get('name') or 'shape'}"
+                k = 1
+                while nm in taken:
+                    k += 1
+                    nm = f"{where}_{c.get('name') or 'shape'}_{k}"
+                taken.add(nm)
+                c.set("name", nm)
+            tree.insert(insert_at, new)
+            insert_at += 1
+            notes.append(new.xpath(".//p:cNvPr/@name")[0])
+    if notes:
+        slide._element.set("showMasterSp", "0")
+        return [f"layout / master graphics copied onto the slide: {len(notes)} ({', '.join(notes[:6])}{' ...' if len(notes) > 6 else ''})"]
+    return []
 
 
 # ------------------------------------------------------------------ step 5: clean-up
@@ -649,11 +811,12 @@ def fit_tokens(prs) -> int:
     return n
 
 
-# ------------------------------------------------------------------main
+# ------------------------------------------------------------------ main
 def make_template(design: str | Path, out: str | Path | None = None, slide: int = 1, all_slides: bool = False) -> tuple[Path, list[str]]:
     design = Path(design)
     out = Path(out) if out else ROOT / "templates" / f"{design.stem}_template.pptx"
     prs = Presentation(str(design))
+    _MAP.update({"labels": {}, "logo_rows": {}, "shapes": {}})
     n_slides = len(prs.slides)
     if not all_slides:
         keep_only_slide(prs, slide - 1)  # the template is one slide (the one-pager)
@@ -667,9 +830,16 @@ def make_template(design: str | Path, out: str | Path | None = None, slide: int 
     n, lb = tokenize_logo(prs, slot_boxes)
     report += n + tokenize_texts(prs, lb, slot_boxes) + add_missing_text_tokens(prs, lb, slot_boxes)
     report += remove_leftover_samples(prs)
+    report += copy_cell_fill_to_shapes(prs)
     report.append(f"token text fitted to its box: {fit_tokens(prs)} placeholders")
+    if not all_slides:  # other slides would still need the layout graphics
+        report += bake_layout_graphics(prs)
+    _collect_shape_map(prs)
     out.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(out))
+    map_path = out.with_suffix(".map.json")  # the pipeline reads <template>.map.json: it then needs no guessing of its own
+    json.dump(_MAP, open(map_path, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+    report.append(f"map written -> {map_path}  ({len(_MAP['labels'])} labels, {len(_MAP['logo_rows'])} logo rows, {len(_MAP['shapes'])} shapes)")
 
     have = tokens_in(prs)
     wanted = (set(TO_SECTION_KEYS) - set(ROWS)) | {"logo:company_logo"} | {f"logo:{r}[{i}]" for r in ROWS for i in range(4)}
